@@ -21,7 +21,8 @@ const PERSONALITY = `あなたはスマートスピーカーから声で答え�
 - インターネット検索はできません。最新の天気やニュースなどは、分からないと正直に伝えます。`;
 
 const WELCOME = "はい、何を話しましょうか？";
-const REPROMPT = "ほかに聞きたいことはありますか？";
+const WELCOME_BACK = "はい、続きをどうぞ。";
+const REPROMPT = "まだ聞いていますよ。続けてどうぞ。";
 const HELP = "聞きたいことを、そのまま話しかけてください。終わるときは、ストップと言ってください。";
 const GOODBYE = "またいつでも話しかけてください。";
 const NOT_HEARD = "うまく聞き取れませんでした。もう一度お願いします。";
@@ -29,6 +30,7 @@ const NOT_HEARD = "うまく聞き取れませんでした。もう一度お願�
 const TIME_LIMIT_MS = 6500; // アレクサは約8秒で待つのをやめるので、その前に切り上げる
 const MAX_TOKENS = 800;
 const MAX_HISTORY = 10; // 覚えておく会話の量（5往復）
+const RESUME_MS = 10 * 60 * 1000; // 途切れても、この時間内に開き直せば続きから話せる（0で無効）
 
 const PROVIDERS = {
   chatgpt: { keyName: "OPENAI_API_KEY", model: "gpt-6-luna", build: openaiRequest },
@@ -84,13 +86,15 @@ export async function POST(request) {
 
 async function handle(event, deadline) {
   const { request } = event;
-  const history = event.session?.attributes?.history ?? [];
+  const userId = event.session?.user?.userId ?? event.context?.System?.user?.userId;
+  const history = event.session?.attributes?.history ?? recall(userId);
 
-  if (request.type === "LaunchRequest") return speak(WELCOME, history);
+  if (request.type === "LaunchRequest") return speak(history.length ? WELCOME_BACK : WELCOME, history);
 
   if (request.type === "IntentRequest") {
     const { name, slots } = request.intent;
     if (["AMAZON.StopIntent", "AMAZON.CancelIntent", "AMAZON.NavigateHomeIntent"].includes(name)) {
+      recentChats.delete(userId); // 「ストップ」と言われたら忘れる
       return speak(GOODBYE, [], true);
     }
     if (name === "AMAZON.HelpIntent") return speak(HELP, history);
@@ -101,7 +105,9 @@ async function handle(event, deadline) {
     const messages = [...history, { role: "user", text: question }];
     try {
       const answer = await askAI(messages, deadline);
-      return speak(answer, [...messages, { role: "assistant", text: answer }].slice(-MAX_HISTORY));
+      const updated = [...messages, { role: "assistant", text: answer }].slice(-MAX_HISTORY);
+      if (userId) recentChats.set(userId, { history: updated, at: Date.now() });
+      return speak(answer, updated);
     } catch (error) {
       if (!(error instanceof SpokenError)) console.error(error);
       const message = error instanceof SpokenError ? error.message : "エラーが起きました。もう一度お願いします。";
@@ -109,8 +115,21 @@ async function handle(event, deadline) {
     }
   }
 
+  // 途切れた理由の記録（会話の中身は残さない）
+  // USER_INITIATED=終了の言葉 / EXCEEDED_MAX_REPROMPTS=無言 / ERROR=エラー
+  if (request.type === "SessionEndedRequest") console.log("Session ended:", request.reason);
   if (request.error) console.error("Alexa session error:", JSON.stringify(request.error));
   return { version: "1.0", response: {} };
+}
+
+// 直前の会話をサーバーのメモリにだけ一時的に置く。保存先はなく、サーバーが休むと消える
+const recentChats = new Map();
+
+function recall(userId) {
+  for (const [id, chat] of recentChats) {
+    if (Date.now() - chat.at >= RESUME_MS) recentChats.delete(id);
+  }
+  return recentChats.get(userId)?.history ?? [];
 }
 
 function speak(text, history, end = false) {
