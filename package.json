@@ -1,0 +1,6 @@
+{
+  "name": "alexa-ai-chat",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "24.x" }
+}
